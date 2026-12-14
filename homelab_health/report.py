@@ -125,6 +125,12 @@ def analyze(marker, manifest, contents):
         for flag in ("byte_limit_reached", "incomplete_frame", "line_limit_may_be_reached"):
             if entry.get(flag):
                 gap(entry["name"], flag, marker["collection_finished_utc"])
+        if entry.get("log_history_gap_detected"):
+            gap(entry["name"], "Docker history omitted newer records returned by a bounded tail; the log window remains incomplete.",
+                marker["collection_finished_utc"])
+        elif (entry.get("tail_check") or {}).get("status") in ("inconclusive", "unavailable"):
+            gap(entry["name"], "Docker log tail comparison was inconclusive; history could not be cross-checked.",
+                marker["collection_finished_utc"])
     for name in contents:
         if name.endswith("/gap.json"):
             gap(name, "Evidence spool reached its configured daily limit; inspect timestamp in this file.", marker["collection_finished_utc"])
