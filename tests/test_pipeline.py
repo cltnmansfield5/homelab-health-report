@@ -63,6 +63,31 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue((self.root / "report.json").is_file())
         self.assertIn("keyword counts are not incident counts", (self.root / "report.md").read_text())
 
+    def test_docker_tail_recovery_flags_partial_coverage_in_verified_report(self):
+        docker = Docker()
+        docker.version = "1.55"
+
+        def logs_response(path, query, _limit):
+            if query["tail"] == 20000:
+                return b"", False
+            payload = f'{stamp(parse_time(self.marker["requested_end_utc"]))} tail fixture token=secret-fixture-value\n'.encode()
+            return struct.pack(">BxxxI", 1, len(payload)) + payload, False
+
+        with patch.object(docker, "get", side_effect=logs_response):
+            with patch.object(self.collector.docker, "logs", side_effect=docker.logs):
+                marker = self.collector.bundle()
+        archive = self.collector.outbox / marker["archive_name"]
+        ready = self.collector.outbox / (marker["bundle_id"] + ".ready.json")
+        _, manifest, contents = read_verified_bundle(archive, ready)
+        member = f"logs/{CONTAINER}.log"
+        entry = next(e for e in manifest["files"] if e["name"] == member)
+        self.assertTrue(entry["log_history_gap_detected"])
+        self.assertEqual(entry["tail_check"]["recovered_records"], 1)
+        self.assertIn(b"tail fixture token=[REDACTED]", contents[member])
+        result = report(archive, ready, self.root / "partial.md")
+        self.assertTrue(any(f["source"] == member and "window remains incomplete" in f["message"]
+                            for f in result["findings"]))
+
     def test_failed_archive_upload_never_publishes_ready(self):
         self.drive.fail_archives = True
         result = self.uploader.once()

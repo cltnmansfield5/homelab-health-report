@@ -50,6 +50,16 @@ at most seven days of backfill. Never sum overlapping records as separate events
 Per-file observed first/last record times describe export records, not necessarily
 the original event span of a journal contained in a record.
 
+Docker log entries in the manifest can include a `tail_check` against a short,
+bounded read using the same container ID and requested time window. If the short
+tail proves the history read omitted newer records, `log_history_gap_detected`
+marks the window incomplete, even if a follow-up tail recovers some of the
+missing entries. Recovery appends only a newer suffix within the existing source
+budget. The entry reports observed Docker timestamps and how many records were
+recovered. Matching latest timestamps do not establish continuity. An
+inconclusive or unavailable comparison cannot verify history; a quiet container
+returning no records in both reads is not itself an error.
+
 ### Optional noise compaction
 
 These additive record fields do not change the archive or receipt schema.

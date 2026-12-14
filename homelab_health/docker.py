@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import contextlib
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 import fnmatch
 import hashlib
+import http.client
 import json
 import re
 import struct
@@ -14,6 +15,22 @@ import urllib.request
 
 from .common import MIB, atomic_json, now, read_json
 from .noise import compact_exec, routine_exec
+
+
+LOG_TIMESTAMP = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z ", re.MULTILINE)
+
+
+def log_records(text, clipped=False):
+    """Keep original records, including continuations, with sortable UTC keys."""
+    matches = iter(LOG_TIMESTAMP.finditer(text))
+    first = next(matches, None)
+    while first is not None:
+        following = next(matches, None)
+        if following is None and clipped:
+            break
+        key = first[1] + "." + (first[2] or "").ljust(9, "0") + "Z"
+        yield key, text[first.start():following.start() if following else len(text)]
+        first = following
 
 
 class Docker:
@@ -82,10 +99,86 @@ class Docker:
         return result
 
     def logs(self, container, start, end, tty, tail=20000, limit=8 * MIB):
-        raw, truncated = self.get(self.api_path("/containers/" + container + "/logs"),
-                                  {"stdout": "1", "stderr": "1", "timestamps": "1", "follow": "0", "since": int(start.timestamp()), "until": int(end.timestamp()), "tail": tail}, limit)
-        text, damaged = demux(raw, tty)
-        return text, {"byte_limit_reached": truncated, "incomplete_frame": damaged, "line_limit_may_be_reached": len(text.splitlines()) >= tail}
+        path = self.api_path("/containers/" + container + "/logs")
+        params = {"stdout": "1", "stderr": "1", "timestamps": "1", "follow": "0",
+                  "since": int(start.timestamp()), "until": int(end.timestamp())}
+
+        def read(lines, budget):
+            raw, limited = self.get(path, {**params, "tail": lines}, budget)
+            text, damaged = demux(raw, tty)
+            return text, limited, damaged
+
+        text, truncated, damaged = read(tail, limit)
+        meta = {"byte_limit_reached": truncated, "incomplete_frame": damaged,
+                "line_limit_may_be_reached": len(text.splitlines()) >= tail}
+        times = [key for key, _ in log_records(text)]
+        latest = max(times, default=None)
+        meta.update(observed_first_utc=min(times, default=None), observed_last_utc=latest)
+        if tail <= 1:
+            return text, meta
+
+        check = meta["tail_check"] = {"primary_latest_utc": latest}
+        short = min(100, tail // 2)
+        def probe(lines, budget):
+            candidate, limited, broken = read(lines, min(limit, budget))
+            return list(log_records(candidate, clipped=limited or broken)), limited or broken
+
+        try:
+            recent, clipped = probe(short, 256 * 1024)
+        except (OSError, http.client.HTTPException) as exc:
+            check.update(status="unavailable", error=type(exc).__name__)
+            return text, meta
+        probe_latest = max((key for key, _ in recent), default=None)
+        check.update(probe_latest_utc=probe_latest, probe_clipped=clipped)
+        if probe_latest is None or (latest is not None and probe_latest <= latest):
+            if clipped or (probe_latest is None and latest is not None) or probe_latest != latest:
+                check["status"] = "inconclusive"
+            else:
+                check["status"] = "matching_latest" if latest else "no_records"
+            return text, meta
+
+        check["status"] = "newer_tail"
+        meta["log_history_gap_detected"] = True
+        # A wider tail may hit the same bad section as the primary read.
+        # Keep the shorter result and add only extra occurrences from each read.
+        reads = [recent]
+        if short < min(tail - 1, 1000):
+            try:
+                wider, clipped = probe(min(tail - 1, 1000), MIB)
+                reads.insert(0, wider)
+                check["recovery_clipped"] = clipped
+            except (OSError, http.client.HTTPException) as exc:
+                check["recovery_error"] = type(exc).__name__
+
+        seen, recover = Counter(), []
+        for records in reads:
+            counts = Counter()
+            for key, record in records:
+                # Only append a proven newer suffix; don't claim middle coverage.
+                if latest is not None and key <= latest:
+                    continue
+                counts[record] += 1
+                if counts[record] > seen[record]:
+                    recover.append((key, record))
+            seen |= counts
+
+        separator = "\n" if text and not text.endswith("\n") else ""
+        remaining = limit - len(text.encode()) - len(separator)
+        kept = []
+        for key, record in reversed(sorted(recover, key=lambda item: item[0])):
+            if kept and not record.endswith("\n"):
+                record += "\n"
+            size = len(record.encode())
+            if size > remaining:
+                break
+            kept.append((key, record))
+            remaining -= size
+        if kept:
+            text += separator + "".join(record for _, record in reversed(kept))
+            meta["observed_first_utc"] = meta["observed_first_utc"] or kept[-1][0]
+            meta["observed_last_utc"] = kept[0][0]
+        check.update(recovered_records=len(kept), recovery_output_limited=len(kept) < len(recover))
+        return text, meta
 
 
 def demux(raw, tty=False):
